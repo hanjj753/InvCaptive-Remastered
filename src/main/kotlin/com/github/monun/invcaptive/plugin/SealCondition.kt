@@ -35,9 +35,9 @@ object SealConditions {
      * 블록 파괴. 어떤 블록인지는 Lore 에서 가려진다 (obfuscated). 가린 글자 수는 한국어 이름의 공백 제외 글자 수와 같다.
      * 봉인할 때 이미 캔 블록이면 빨간색으로 표시한다.
      */
-    fun breakBlock(type: Material): SealCondition {
+    fun breakBlock(type: Material, blockLog: BlockLog): SealCondition {
         val length = BlockNames.koreanName(type)?.count { !it.isWhitespace() }?.takeIf { it > 0 } ?: 3
-        val red = BlockLog.isBroken(type)
+        val red = blockLog.isBroken(type)
 
         fun part(text: Component) = if (red) text.color(NamedTextColor.RED) else text
 
@@ -54,11 +54,11 @@ object SealConditions {
      * 무작위 조건 하나. 획득 / 처치 / 안 캔 블록 파괴 중 종류를 먼저 고른다.
      * 이미 쓰이는 조건은 피하고, 지금 공유 인벤토리에 이미 있는 아이템은 고르지 않는다.
      */
-    fun random(inUse: Set<String>, unbroken: List<Material>): SealCondition? {
+    fun random(inUse: Set<String>, unbroken: List<Material>, inventory: SharedInventory, blockLog: BlockLog): SealCondition? {
         val kinds = listOf(
-            OBTAIN.filter { !SharedInventory.holds(it) }.map { obtain(it) },
+            OBTAIN.filter { !inventory.holds(it) }.map { obtain(it) },
             KILL.map { kill(it) },
-            unbroken.map { breakBlock(it) }
+            unbroken.map { breakBlock(it, blockLog) }
         ).filter { it.isNotEmpty() }
 
         val pool = kinds.randomOrNull() ?: return null

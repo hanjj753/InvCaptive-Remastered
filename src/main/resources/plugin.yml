@@ -2,20 +2,24 @@ name: $pluginName
 main: $pluginMain
 version: $version
 api-version: '26.2'
-description: 모든 플레이어가 하나의 인벤토리를 공유하는 불편한 동거
+website: https://github.com/hanjj753/InvCaptive-Remastered
+description: 선택한 그룹별로 인벤토리와 칸 해제 진행도를 공유하는 불편한 동거
 
 commands:
   invcaptive:
-    description: 공유 인벤토리 잠금 / 해제한 블록 확인
-    usage: /<command> [blocks [페이지]]
+    description: 공유 그룹 선택 / 그룹 관리 / 확인 후 초기화
+    usage: /<command> [join <그룹>|solo|leave|group|reset|blocks|list|stop]
     aliases: [inv]
   q:
     description: 파괴한 블록 목록 (/invcaptive blocks 와 같음)
     usage: /<command> [페이지]
 
 permissions:
+  invcaptive.play:
+    description: 그룹 선택, 참여, 1인 그룹, 참여 종료
+    default: true
   invcaptive.command:
-    description: /invcaptive (잠금), /invcaptive list 사용
+    description: 그룹 관리, 초기화, 일시 중지 및 관리자 명령 사용
     default: op
   invcaptive.blocks:
     description: /invcaptive blocks 사용

@@ -18,6 +18,11 @@ dependencies {
     compileOnly("io.papermc.paper:paper-api:26.2.build.+")
     // kotlin stdlib is bundled into the plugin jar (see jar task) so no external Kotlin plugin is needed
     implementation(kotlin("stdlib"))
+    testImplementation(platform("org.junit:junit-bom:5.11.4"))
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testImplementation("org.mockbukkit.mockbukkit:mockbukkit-v26.2:4.117.0")
+    testImplementation("io.papermc.paper:paper-api:26.2.build.+")
 }
 
 java {
@@ -32,6 +37,9 @@ kotlin {
 }
 
 tasks {
+    test {
+        useJUnitPlatform()
+    }
     processResources {
         val props = mapOf(
             "pluginName" to project.property("pluginName"),

@@ -50,12 +50,12 @@ import kotlin.random.Random
 /**
  * 불편한 동거 (InvCaptive)
  *
- * 모든 플레이어가 인벤토리를 공유한다. /invcaptive 로 인벤토리가 장벽으로 잠기고,
+ * 참여자가 선택한 그룹 안에서 인벤토리를 공유한다. /invcaptive에서 그룹을 선택하고,
  * 시드로 정해진 블록을 파괴할 때마다 칸이 하나씩 해제된다.
  *
  * Original concept and event logic: Noonmaru (GPL-3.0)
  */
-class InvCaptivePlugin : JavaPlugin(), Listener {
+open class InvCaptivePlugin : JavaPlugin(), Listener {
 
     private companion object {
         const val PERM_ADMIN = "invcaptive.command"
@@ -89,11 +89,9 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
 
     private lateinit var slotsByType: EnumMap<Material, Int>
 
-    private val inventoryFile: File
-        get() = File(dataFolder, "inventory.yml")
-
-    private val blocksFile: File
-        get() = File(dataFolder, "broken-blocks.yml")
+    private lateinit var groups: InventoryGroups
+    private lateinit var groupCommands: GroupCommands
+    private var ready = false
 
     override fun onEnable() {
         BlockNames.load(this)
@@ -102,15 +100,17 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
         val seed = loadSeed()
         slotsByType = createSlotMap(seed)
 
-        SharedInventory.load(inventoryFile)
-        BlockLog.load(blocksFile)
+        groups = InventoryGroups(this)
+        groups.load()
+        groupCommands = GroupCommands(this, groups)
         server.pluginManager.registerEvents(this, this)
 
         // 이미 접속해 있는 플레이어(리로드 등)에게 공유 인벤토리 적용
-        SharedInventory.push(Bukkit.getOnlinePlayers())
+        Bukkit.getOnlinePlayers().forEach(groups::onJoin)
+        ready = true
 
-        server.scheduler.runTaskTimer(this, Runnable { SharedInventory.sync() }, 1L, 1L)
-        server.scheduler.runTaskTimer(this, Runnable { checkObtainSeals() }, 10L, 10L)
+        server.scheduler.runTaskTimer(this, Runnable { groups.sync() }, 1L, 1L)
+        server.scheduler.runTaskTimer(this, Runnable { groups.all().forEach { checkObtainSeals(it) } }, 10L, 10L)
 
         // config.yml 의 update-check: false 로 확인을 끄고, auto-update: false 로 자동 다운로드만 끌 수 있다
         val config = YamlConfiguration.loadConfiguration(configFile)
@@ -156,8 +156,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     }
 
     private fun saveAll() {
-        SharedInventory.save(inventoryFile)
-        BlockLog.save(blocksFile)
+        if (ready) groups.saveAll()
     }
 
     private val configFile: File
@@ -254,7 +253,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
         lines += "# $EXCLUDED_FILE_MARKER"
         lines += "# 슬롯 대응(칸 해제 블록)에서 제외할 블록의 Material 이름을 한 줄에 하나씩(또는 쉼표로 구분해) 적습니다."
         lines += "# 줄을 지우면 제외가 풀리고, 이름을 추가하면 제외됩니다. # 뒤는 주석입니다."
-        lines += "# 수정 후 서버를 재시작해야 적용되며, 적용되면 슬롯 대응이 바뀌므로 /invcaptive 로 다시 시작하세요."
+        lines += "# 수정 후 서버를 재시작해야 적용되며, 슬롯 대응이 바뀔 수 있으므로 적용 전 그룹 진행도를 백업하세요. 초기화가 필요하면 /invcaptive reset을 사용하세요."
         lines += "# 이 파일을 지우면 내장 기본 목록으로 다시 만들어집니다."
         lines += ""
 
@@ -312,7 +311,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
             Component.text()
                 .append(Component.text(if (action == "add") "제외 목록에 추가: " else "제외 목록에서 삭제: ", NamedTextColor.GREEN))
                 .append(BlockNames.displayName(type, NamedTextColor.WHITE))
-                .append(Component.text(" — 서버 재시작 후 적용됩니다. 적용되면 슬롯 대응이 바뀌므로 /$label 로 다시 시작하세요.", NamedTextColor.GRAY))
+                .append(Component.text(" — 서버 재시작 후 적용됩니다. 슬롯 대응이 바뀔 수 있습니다. 초기화가 필요하면 /$label reset을 사용하세요.", NamedTextColor.GRAY))
                 .build()
         )
     }
@@ -348,7 +347,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
 
     @EventHandler
     fun onPlayerJoin(event: PlayerJoinEvent) {
-        SharedInventory.applyTo(event.player)
+        groups.onJoin(event.player)
 
         updateChecker?.notify(event.player)
     }
@@ -356,7 +355,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     @Suppress("UNUSED_PARAMETER")
     @EventHandler
     fun onPlayerQuit(event: PlayerQuitEvent) {
-        saveAll()
+        groups.onQuit(event.player)
     }
 
     @Suppress("UNUSED_PARAMETER")
@@ -367,6 +366,9 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
 
     @EventHandler
     fun onInventoryClick(event: InventoryClickEvent) {
+        val player = event.whoClicked as? Player ?: return
+        if (groups.activeGroup(player) == null) return
+
         if (SharedInventory.isLockItem(event.currentItem)) {
             event.isCancelled = true
             return
@@ -387,6 +389,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
 
     @EventHandler
     fun onDropItem(event: PlayerDropItemEvent) {
+        if (groups.activeGroup(event.player) == null) return
         if (SharedInventory.isLockItem(event.itemDrop.itemStack)) {
             event.isCancelled = true
         }
@@ -394,6 +397,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
 
     @EventHandler
     fun onInteract(event: PlayerInteractEvent) {
+        val game = groups.activeGroup(event.player) ?: return
         val item = event.item ?: return
 
         if (SharedInventory.isLockItem(item)) {
@@ -402,7 +406,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
         }
 
         // 우클릭 장착은 해당 방어구 칸의 방벽을 손으로 옮겨 칸을 풀어 버리므로, 잠겨 있으면 막는다
-        if (SharedInventory.active && event.action.isRightClick) {
+        if (game.inventory.active && event.action.isRightClick) {
             val armorSlot = when (item.type.equipmentSlot) {
                 EquipmentSlot.FEET -> 36
                 EquipmentSlot.LEGS -> 37
@@ -411,7 +415,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
                 else -> return
             }
 
-            if (SharedInventory.isLocked(armorSlot)) {
+            if (game.inventory.isLocked(armorSlot)) {
                 event.setUseItemInHand(Event.Result.DENY)
             }
         }
@@ -419,13 +423,14 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
 
     @EventHandler
     fun onItemSpawn(event: ItemSpawnEvent) {
-        if (SharedInventory.isLockItem(event.entity.itemStack)) {
+        if (SharedInventory.isTaggedLockItem(event.entity.itemStack)) {
             event.isCancelled = true
         }
     }
 
     @EventHandler
     fun onSwap(event: PlayerSwapHandItemsEvent) {
+        if (groups.activeGroup(event.player) == null) return
         if (SharedInventory.isLockItem(event.offHandItem) || SharedInventory.isLockItem(event.mainHandItem)) {
             event.isCancelled = true
         }
@@ -433,35 +438,35 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
 
     @EventHandler(ignoreCancelled = true)
     fun onBlockBreak(event: BlockBreakEvent) {
-        if (!SharedInventory.active) return
+        val game = groups.activeGroup(event.player) ?: return
 
-        breakBlock(event.player.name, event.block.type)
+        breakBlock(game, event.player.name, event.block.type)
     }
 
     /**
      * 블록 파괴 처리: 파괴 기록을 남기고, 대응하는 칸이 잠겨 있으면 해제한다.
      * 실제 파괴와 /invcaptive list 클릭이 같은 처리를 쓴다. 칸이 해제되면 true.
      */
-    private fun breakBlock(playerName: String, type: Material): Boolean {
-        BlockLog.recordBreak(type)
+    private fun breakBlock(game: InventoryGroup, playerName: String, type: Material): Boolean {
+        game.blocks.recordBreak(type)
 
-        for ((sealed, condition) in SharedInventory.sealedSlots()) {
-            if (condition == "break:${type.name}") unseal(sealed, condition, playerName)
+        for ((sealed, condition) in game.inventory.sealedSlots()) {
+            if (condition == "break:${type.name}") unseal(game, sealed, condition, playerName)
         }
 
         val slot = slotsByType[type] ?: return false
 
-        if (!SharedInventory.release(slot)) return false
+        if (!game.inventory.release(slot)) return false
 
-        BlockLog.recordRelease(type, slot, playerName)
+        game.blocks.recordRelease(type, slot, playerName)
 
-        for (player in Bukkit.getOnlinePlayers()) {
+        for (player in groups.onlineMembers(game)) {
             player.world.spawn(player.location, Firework::class.java)
         }
 
         val blockName = BlockNames.displayName(type, NamedTextColor.GOLD)
 
-        Bukkit.broadcast(
+        broadcast(game,
             Component.text()
                 .append(Component.text(playerName, NamedTextColor.RED))
                 .append(Component.text("님이 "))
@@ -476,20 +481,20 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     /** 사망 시 장벽을 제외한 공유 인벤토리 전체를 사망 위치에 드롭한다 */
     @EventHandler
     fun onPlayerDeath(event: PlayerDeathEvent) {
-        if (!SharedInventory.active) return
+        val game = groups.activeGroup(event.entity) ?: return
 
         event.keepInventory = true
 
         val drops = event.drops
         drops.clear()
-        drops.addAll(SharedInventory.takeAllExceptBarriers())
+        drops.addAll(game.inventory.takeAllExceptBarriers())
 
-        if (deathPenalty) sealOnDeath(event.entity.name, event.deathMessage())
+        if (deathPenalty) sealOnDeath(game, event.entity.name, event.deathMessage())
     }
 
-    private fun sealOnDeath(playerName: String, deathMessage: Component?) {
-        if (difficulty == Difficulty.NORMAL && SharedInventory.sealLimitReached()) {
-            Bukkit.broadcast(
+    private fun sealOnDeath(game: InventoryGroup, playerName: String, deathMessage: Component?) {
+        if (difficulty == Difficulty.NORMAL && game.inventory.sealLimitReached()) {
+            broadcast(game,
                 Component.text()
                     .append(Component.text(playerName, NamedTextColor.RED))
                     .append(Component.text("님이 사망했지만 봉인이 열린 칸의 절반에 도달해 더 봉인되지 않았습니다.", NamedTextColor.GRAY))
@@ -504,23 +509,23 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
             deathMessage
         )
 
-        SharedInventory.sealRandomSlot(death) { inUse ->
+        game.inventory.sealRandomSlot(death) { inUse ->
             // Extreme: 캔 블록 중 칸 해제에 쓰이지 않은 블록도 조건에 포함
             val blocks = candidates.filter {
-                if (difficulty == Difficulty.EXTREME) BlockLog.releaseOf(it) == null else !BlockLog.isBroken(it)
+                if (difficulty == Difficulty.EXTREME) game.blocks.releaseOf(it) == null else !game.blocks.isBroken(it)
             }
 
-            SealConditions.random(inUse, blocks)
+            SealConditions.random(inUse, blocks, game.inventory, game.blocks)
         } ?: return
 
-        Bukkit.broadcast(
+        broadcast(game,
             Component.text()
                 .append(Component.text(playerName, NamedTextColor.RED))
                 .append(Component.text("님이 사망하여 무작위 인벤토리 한칸이 봉인되었습니다."))
                 .build()
         )
 
-        for (player in Bukkit.getOnlinePlayers()) {
+        for (player in groups.onlineMembers(game)) {
             player.playSound(player.location, "minecraft:ambient.warped_forest.mood", 10f, 0.6f)
             player.playSound(player.location, "minecraft:entity.ravager.celebrate", 10f, 0.6f)
         }
@@ -529,23 +534,22 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     /** 보스 등을 플레이어가 처치하면 해당 조건의 봉인을 푼다 */
     @EventHandler
     fun onEntityDeath(event: EntityDeathEvent) {
-        if (!SharedInventory.active) return
-
         val killer = event.entity.killer ?: return
+        val game = groups.activeGroup(killer) ?: return
         val id = "kill:${event.entityType.name}"
 
-        for ((slot, condition) in SharedInventory.sealedSlots()) {
-            if (condition == id) unseal(slot, id, killer.name)
+        for ((slot, condition) in game.inventory.sealedSlots()) {
+            if (condition == id) unseal(game, slot, id, killer.name)
         }
     }
 
     /** 아이템 획득 조건은 공유 인벤토리를 0.5초마다 확인해 푼다 */
-    private fun checkObtainSeals() {
-        if (!SharedInventory.active) return
+    private fun checkObtainSeals(game: InventoryGroup) {
+        if (!game.inventory.active) return
 
-        for ((slot, id) in SharedInventory.sealedSlots()) {
+        for ((slot, id) in game.inventory.sealedSlots()) {
             val type = SealConditions.obtainedMaterial(id) ?: continue
-            if (SharedInventory.holds(type)) unseal(slot, id, null)
+            if (game.inventory.holds(type)) unseal(game, slot, id, null)
         }
     }
 
@@ -557,10 +561,10 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
                 SealCondition(conditionId, Component.text().append(BlockNames.displayName(it, NamedTextColor.GOLD)).append(Component.text(" 파괴")).build())
             }
 
-    private fun unseal(slot: Int, conditionId: String, playerName: String?) {
-        if (!SharedInventory.unseal(slot)) return
+    private fun unseal(game: InventoryGroup, slot: Int, conditionId: String, playerName: String?) {
+        if (!game.inventory.unseal(slot)) return
 
-        for (player in Bukkit.getOnlinePlayers()) {
+        for (player in groups.onlineMembers(game)) {
             player.world.spawn(player.location, Firework::class.java)
         }
 
@@ -576,28 +580,30 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
         message.append(Component.text(if (playerName != null) "하여 " else " 조건을 달성하여 "))
         message.append(Component.text("인벤토리 봉인이 한칸 해제되었습니다!"))
 
-        Bukkit.broadcast(message.build())
+        broadcast(game, message.build())
     }
 
     override fun onCommand(sender: CommandSender, command: Command, label: String, args: Array<out String>): Boolean {
+        if (!command.name.equals("q", ignoreCase = true) && groupCommands.handle(sender, label, args)) return true
+
         // /q [페이지] : 파괴한 블록 목록
         if (command.name.equals("q", ignoreCase = true)) {
-            if (requirePermission(sender, PERM_BLOCKS)) sendBrokenBlocks(sender, args.toList())
+            if (requirePermission(sender, PERM_BLOCKS)) {
+                val game = selectedGame(sender) ?: return true
+                sendBrokenBlocks(game, sender, args.toList())
+            }
             return true
         }
 
         when (args.firstOrNull()?.lowercase()) {
-            null -> if (requirePermission(sender, PERM_ADMIN)) {
-                SharedInventory.captive()
-                BlockLog.clear()
-            }
-
             "blocks" -> if (requirePermission(sender, PERM_BLOCKS)) {
-                sendBrokenBlocks(sender, args.drop(1))
+                val game = selectedGame(sender) ?: return true
+                sendBrokenBlocks(game, sender, args.drop(1))
             }
 
             "list" -> if (requirePermission(sender, PERM_ADMIN)) {
-                sendSlotList(sender)
+                val game = selectedGame(sender) ?: return true
+                sendSlotList(game, sender)
             }
 
             "excluded" -> if (requirePermission(sender, PERM_BLOCKS)) {
@@ -643,19 +649,8 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
                 )
             }
 
-            "stop" -> if (requirePermission(sender, PERM_ADMIN)) {
-                if (!SharedInventory.active) {
-                    sender.sendMessage(Component.text("이미 종료된 상태입니다. /$label 로 다시 시작할 수 있습니다.", NamedTextColor.YELLOW))
-                } else {
-                    SharedInventory.stop()
-                    Bukkit.broadcast(
-                        Component.text("InvCaptive가 종료되었습니다. 인벤토리 잠금과 공유가 해제됩니다.", NamedTextColor.GREEN)
-                    )
-                }
-            }
-
             else -> sender.sendMessage(
-                Component.text("사용법: /$label blocks [broken|unbroken|all] [페이지] (블록 확인)", NamedTextColor.RED)
+                Component.text("사용법: /$label (그룹 선택), join <그룹>, solo, leave, blocks, list, reset, group", NamedTextColor.RED)
             )
         }
 
@@ -668,14 +663,19 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
         alias: String,
         args: Array<out String>
     ): List<String> {
+        if (!command.name.equals("q", ignoreCase = true) && args.size > 1) {
+            groupCommands.completions(sender, args)?.let { return it }
+        }
+
         if (command.name.equals("q", ignoreCase = true)) {
             if (!sender.hasPermission(PERM_BLOCKS)) return emptyList()
 
-            return blocksCompletions(args.toList())
+            return groupCommands.selected(sender)?.let { blocksCompletions(it, args.toList()) }.orEmpty()
         }
 
         return when (args.size) {
             1 -> buildList {
+                if (sender.hasPermission("invcaptive.play")) addAll(listOf("join", "solo", "leave"))
                 if (sender.hasPermission(PERM_BLOCKS)) {
                     add("blocks")
                     add("excluded")
@@ -685,11 +685,13 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
                     add("exclude")
                     add("deathpenalty")
                     add("stop")
+                    add("reset")
+                    add("group")
                 }
             }.filter { it.startsWith(args[0], ignoreCase = true) }
 
             2 -> if (args[0].equals("blocks", ignoreCase = true) && sender.hasPermission(PERM_BLOCKS)) {
-                blocksCompletions(args.drop(1))
+                groupCommands.selected(sender)?.let { blocksCompletions(it, args.drop(1)) }.orEmpty()
             } else if (args[0].equals("deathpenalty", ignoreCase = true) && sender.hasPermission(PERM_ADMIN)) {
                 listOf("on", "off", "difficulty").filter { it.startsWith(args[1], ignoreCase = true) }
             } else if (args[0].equals("exclude", ignoreCase = true) && sender.hasPermission(PERM_ADMIN)) {
@@ -699,7 +701,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
             }
 
             3 -> if (args[0].equals("blocks", ignoreCase = true) && sender.hasPermission(PERM_BLOCKS)) {
-                blocksCompletions(args.drop(1))
+                groupCommands.selected(sender)?.let { blocksCompletions(it, args.drop(1)) }.orEmpty()
             } else if (args[0].equals("deathpenalty", ignoreCase = true) && args[1].equals("difficulty", ignoreCase = true) && sender.hasPermission(PERM_ADMIN)) {
                 Difficulty.values().map { it.name.lowercase() }.filter { it.startsWith(args[2], ignoreCase = true) }
             } else if (args[0].equals("exclude", ignoreCase = true) && sender.hasPermission(PERM_ADMIN)) {
@@ -716,6 +718,16 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
 
             else -> emptyList()
         }
+    }
+
+    private fun selectedGame(sender: CommandSender): InventoryGroup? {
+        val game = groupCommands.selected(sender)
+        if (game == null) sender.sendMessage(Component.text("먼저 /invcaptive에서 그룹에 참여하세요. 관리자는 group select <그룹>으로 선택할 수도 있습니다.", NamedTextColor.YELLOW))
+        return game
+    }
+
+    private fun broadcast(game: InventoryGroup, message: Component) {
+        groups.onlineMembers(game).forEach { it.sendMessage(message) }
     }
 
     private fun requirePermission(sender: CommandSender, node: String): Boolean {
@@ -742,11 +754,11 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     }
 
     /** 범위에 해당하는 블록을 가나다순으로. 안 캔 블록 = 슬롯 대응 후보 중 아직 파괴하지 않은 블록 */
-    private fun blocksFor(filter: BlockFilter, query: String = ""): List<Material> {
+    private fun blocksFor(game: InventoryGroup, filter: BlockFilter, query: String = ""): List<Material> {
         val blocks: Collection<Material> = when (filter) {
-            BlockFilter.BROKEN -> BlockLog.brokenBlocks()
-            BlockFilter.UNBROKEN -> candidates.filter { !BlockLog.isBroken(it) }
-            BlockFilter.ALL -> candidates.toSet() + BlockLog.brokenBlocks()
+            BlockFilter.BROKEN -> game.blocks.brokenBlocks()
+            BlockFilter.UNBROKEN -> candidates.filter { !game.blocks.isBroken(it) }
+            BlockFilter.ALL -> candidates.toSet() + game.blocks.brokenBlocks()
         }
 
         val matcher = searchMatcher(query)
@@ -775,7 +787,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     }
 
     /** blocks / q 명령의 탭 완성. 인자는 [범위] [페이지] 순서 무관하게 각각 최대 하나 */
-    private fun blocksCompletions(args: List<String>): List<String> {
+    private fun blocksCompletions(game: InventoryGroup, args: List<String>): List<String> {
         if (args.isEmpty() || args.size > 2) return emptyList()
 
         val previous = args.dropLast(1)
@@ -785,7 +797,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
 
         return buildList {
             if (filter == null) addAll(listOf("broken", "unbroken", "all"))
-            if (!hasPage) addAll((1..pageCount(blocksFor(filter ?: BlockFilter.BROKEN).size)).map { it.toString() })
+            if (!hasPage) addAll((1..pageCount(blocksFor(game, filter ?: BlockFilter.BROKEN).size)).map { it.toString() })
         }.filter { it.startsWith(current, ignoreCase = true) }
     }
 
@@ -793,7 +805,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
      * 블록 목록을 가나다순으로 보여준다. 명령어를 쓴 사람에게만 표시된다.
      * 인자: [broken|unbroken|all] [페이지]. 칸 해제에 성공한 블록은 금색으로, 해제한 플레이어와 칸 번호를 옆에 표시한다.
      */
-    private fun sendBrokenBlocks(sender: CommandSender, args: List<String>) {
+    private fun sendBrokenBlocks(game: InventoryGroup, sender: CommandSender, args: List<String>) {
         var filter = BlockFilter.BROKEN
         var pageArg: String? = null
         val words = ArrayList<String>()
@@ -815,12 +827,12 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
 
         // 플레이어: 채팅에 쌓이지 않도록 대화상자(Dialog)로 보여주고, 페이지를 넘길 때마다 같은 창을 교체한다.
         if (sender is Player) {
-            showBrokenBlocksDialog(sender, filter, pageArg?.toInt() ?: 1, query)
+            showBrokenBlocksDialog(game, sender, filter, pageArg?.toInt() ?: 1, query)
             return
         }
 
         // 콘솔: 채팅 출력
-        val blocks = blocksFor(filter, query)
+        val blocks = blocksFor(game, filter, query)
 
         if (blocks.isEmpty()) {
             sender.sendMessage(Component.text(emptyMessage(filter, query), NamedTextColor.YELLOW))
@@ -835,11 +847,11 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
             return
         }
 
-        sender.sendMessage(brokenBlocksSummary(blocks, filter, query, page, lastPage))
+        sender.sendMessage(brokenBlocksSummary(game, blocks, filter, query, page, lastPage))
 
         val start = (page - 1) * PAGE_SIZE
         for ((offset, type) in blocks.drop(start).take(PAGE_SIZE).withIndex()) {
-            sender.sendMessage(brokenBlockLine(start + offset + 1, type))
+            sender.sendMessage(brokenBlockLine(game, start + offset + 1, type))
         }
     }
 
@@ -850,9 +862,9 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
         else -> "표시할 블록이 없습니다."
     }
 
-    private fun brokenBlocksSummary(blocks: List<Material>, filter: BlockFilter, query: String, page: Int, lastPage: Int): Component {
-        val brokenCount = blocks.count { BlockLog.isBroken(it) }
-        val releasedCount = blocks.count { BlockLog.releaseOf(it) != null }
+    private fun brokenBlocksSummary(game: InventoryGroup, blocks: List<Material>, filter: BlockFilter, query: String, page: Int, lastPage: Int): Component {
+        val brokenCount = blocks.count { game.blocks.isBroken(it) }
+        val releasedCount = blocks.count { game.blocks.releaseOf(it) != null }
 
         var text = when (filter) {
             BlockFilter.BROKEN -> "$page/$lastPage 페이지 · 총 ${blocks.size}종 · 칸 해제 ${releasedCount}개"
@@ -865,9 +877,9 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
         return Component.text(text, NamedTextColor.YELLOW)
     }
 
-    private fun brokenBlockLine(number: Int, type: Material): Component {
-        val release = BlockLog.releaseOf(type)
-        val broken = release != null || BlockLog.isBroken(type)
+    private fun brokenBlockLine(game: InventoryGroup, number: Int, type: Material): Component {
+        val release = game.blocks.releaseOf(type)
+        val broken = release != null || game.blocks.isBroken(type)
 
         val color = when {
             release != null -> NamedTextColor.GOLD
@@ -892,14 +904,14 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     }
 
     /** 블록 목록 대화상자. 버튼을 누르면 같은 창이 새 페이지/범위로 교체된다. */
-    private fun showBrokenBlocksDialog(player: Player, filter: BlockFilter, requestedPage: Int, query: String = "") {
-        val blocks = blocksFor(filter, query)
+    private fun showBrokenBlocksDialog(game: InventoryGroup, player: Player, filter: BlockFilter, requestedPage: Int, query: String = "") {
+        val blocks = blocksFor(game, filter, query)
         val lastPage = pageCount(blocks.size)
         val page = requestedPage.coerceIn(1, lastPage)
 
         val start = (page - 1) * PAGE_SIZE
         val lines = blocks.drop(start).take(PAGE_SIZE).withIndex().map { (offset, type) ->
-            brokenBlockLine(start + offset + 1, type)
+            brokenBlockLine(game, start + offset + 1, type)
         }
 
         val content = Component.join(
@@ -907,14 +919,18 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
             if (blocks.isEmpty()) {
                 listOf(Component.text(emptyMessage(filter, query), NamedTextColor.YELLOW))
             } else {
-                listOf(brokenBlocksSummary(blocks, filter, query, page, lastPage), Component.empty()) + lines
+                listOf(brokenBlocksSummary(game, blocks, filter, query, page, lastPage), Component.empty()) + lines
             }
         )
 
         fun reopen(viewer: Any?, targetFilter: BlockFilter, target: Int, targetQuery: String = query) {
             val who = viewer as? Player ?: return
             // 콜백에서 바로 새 대화상자를 열면 기존 창이 교체된다. 메인 스레드에서 실행.
-            Bukkit.getScheduler().runTask(this, Runnable { showBrokenBlocksDialog(who, targetFilter, target, targetQuery) })
+            Bukkit.getScheduler().runTask(this, Runnable {
+                if (groupCommands.selected(who)?.id == game.id && who.hasPermission(PERM_BLOCKS)) {
+                    showBrokenBlocksDialog(game, who, targetFilter, target, targetQuery)
+                }
+            })
         }
 
         val options = ClickCallback.Options.builder().build()
@@ -1021,7 +1037,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
 
         val titleText = if (query.isBlank()) "${filter.title} ($page/$lastPage)" else "${filter.title} · 검색 ($page/$lastPage)"
 
-        val base = DialogBase.builder(Component.text(titleText, NamedTextColor.YELLOW))
+        val base = DialogBase.builder(Component.text("[${game.id}] $titleText", NamedTextColor.YELLOW))
             .body(listOf(DialogBody.plainMessage(content, 400)))
             .inputs(listOf(searchInput))
             .pause(false)
@@ -1035,14 +1051,14 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     }
 
     /** 슬롯별로 어떤 블록을 부수면 해제되는지, 현재 잠겨 있는지 표시 */
-    private fun sendSlotList(sender: CommandSender) {
+    private fun sendSlotList(game: InventoryGroup, sender: CommandSender) {
         val entries = slotsByType.entries.sortedBy { it.value }
-        val lockedCount = entries.count { SharedInventory.isBarrierSlot(it.value) }
+        val lockedCount = entries.count { game.inventory.isBarrierSlot(it.value) }
 
-        sender.sendMessage(Component.text("슬롯별 해제 블록 (잠김 $lockedCount/${entries.size})", NamedTextColor.YELLOW))
+        sender.sendMessage(Component.text("[${game.id}] 슬롯별 해제 블록 (잠김 $lockedCount/${entries.size})", NamedTextColor.YELLOW))
 
         for ((type, slot) in entries) {
-            val locked = SharedInventory.isBarrierSlot(slot)
+            val locked = game.inventory.isBarrierSlot(slot)
 
             sender.sendMessage(
                 Component.text()
@@ -1050,14 +1066,14 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
                     .append(
                         BlockNames.displayName(type, if (locked) NamedTextColor.GOLD else NamedTextColor.DARK_GRAY)
                             .hoverEvent(HoverEvent.showText(Component.text("클릭하여 잠금해제")))
-                            .clickEvent(giveClick(type))
+                            .clickEvent(giveClick(game, type))
                     )
                     .append(Component.text(if (locked) " (잠김)" else " (열림)", NamedTextColor.DARK_GRAY))
                     .build()
             )
         }
 
-        val sealed = SharedInventory.sealedSlots()
+        val sealed = game.inventory.sealedSlots()
 
         if (sealed.isEmpty()) return
 
@@ -1072,7 +1088,7 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
                     .append(
                         description.color(NamedTextColor.RED)
                             .hoverEvent(HoverEvent.showText(Component.text("클릭하여 봉인 해제")))
-                            .clickEvent(unsealClick(slot, id))
+                            .clickEvent(unsealClick(game, slot, id))
                     )
                     .build()
             )
@@ -1080,17 +1096,17 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     }
 
     /** 봉인 조건 클릭 시 그 칸의 봉인을 푼다 (OP 전용) */
-    private fun unsealClick(slot: Int, conditionId: String): ClickEvent<*> = ClickEvent.callback(
+    private fun unsealClick(game: InventoryGroup, slot: Int, conditionId: String): ClickEvent<*> = ClickEvent.callback(
         ClickCallback<Audience> { audience ->
             val player = audience as? Player
 
             if (player != null) {
-                if (!player.hasPermission(PERM_ADMIN)) {
+                if (!player.hasPermission(PERM_ADMIN) || groupCommands.selected(player)?.id != game.id) {
                     player.sendMessage(Component.text("이 명령어를 사용할 권한이 없습니다.", NamedTextColor.RED))
-                } else if (SharedInventory.sealConditionOf(SharedInventory.itemAt(slot)) == null) {
+                } else if (SharedInventory.sealConditionOf(game.inventory.itemAt(slot)) != conditionId) {
                     player.sendMessage(Component.text("이미 해제된 칸입니다.", NamedTextColor.YELLOW))
                 } else {
-                    unseal(slot, conditionId, player.name)
+                    unseal(game, slot, conditionId, player.name)
                 }
             }
         },
@@ -1101,16 +1117,16 @@ class InvCaptivePlugin : JavaPlugin(), Listener {
     )
 
     /** 블록 이름 클릭 시 그 블록을 파괴한 것으로 처리해 해당 칸을 해제한다 (OP 전용) */
-    private fun giveClick(type: Material): ClickEvent<*> =ClickEvent.callback(
+    private fun giveClick(game: InventoryGroup, type: Material): ClickEvent<*> =ClickEvent.callback(
         ClickCallback<Audience> { audience ->
             val player = audience as? Player
 
             if (player != null) {
-                if (!player.hasPermission(PERM_ADMIN)) {
+                if (!player.hasPermission(PERM_ADMIN) || groupCommands.selected(player)?.id != game.id) {
                     player.sendMessage(Component.text("이 명령어를 사용할 권한이 없습니다.", NamedTextColor.RED))
-                } else if (!SharedInventory.active) {
+                } else if (!game.inventory.active) {
                     player.sendMessage(Component.text("InvCaptive가 종료된 상태입니다. /invcaptive 로 다시 시작하세요.", NamedTextColor.YELLOW))
-                } else if (!breakBlock(player.name, type)) {
+                } else if (!breakBlock(game, player.name, type)) {
                     player.sendMessage(Component.text("이미 열려 있는 칸입니다.", NamedTextColor.YELLOW))
                 }
             }

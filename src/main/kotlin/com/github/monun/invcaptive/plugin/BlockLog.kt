@@ -6,9 +6,9 @@ import java.io.File
 
 /**
  * 플레이어가 파괴한 블록 종류와, 그중 인벤토리 칸 해제에 성공한 블록의 기록.
- * /invcaptive 로 다시 잠그면 초기화된다.
+ * 해당 그룹의 /invcaptive reset 확인 후 초기화된다.
  */
-object BlockLog {
+class BlockLog {
     data class Release(val slot: Int, val player: String)
 
     private val broken = LinkedHashSet<Material>()
@@ -38,7 +38,7 @@ object BlockLog {
         clear()
         if (!file.exists()) return
 
-        val yaml = YamlConfiguration.loadConfiguration(file)
+        val yaml = YamlConfiguration().apply { load(file) }
 
         for (name in yaml.getStringList("blocks")) {
             Material.matchMaterial(name)?.let { broken += it }
@@ -66,6 +66,6 @@ object BlockLog {
         )
 
         file.parentFile?.mkdirs()
-        yaml.save(file)
+        saveYamlAtomically(yaml, file)
     }
 }

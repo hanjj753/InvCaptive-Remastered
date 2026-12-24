@@ -17,7 +17,7 @@ import java.security.MessageDigest
 import java.time.Duration
 
 /**
- * GitHub 릴리스에서 새 버전이 나왔는지 확인한다. 서버를 켤 때 한 번 확인하고 이후 1시간마다 확인한다.
+ * 이 추가 수정본의 GitHub 릴리스에서 새 버전이 나왔는지 확인한다. 시작 시와 이후 1시간마다 확인한다.
  * 새 버전이 있으면 콘솔에 알리고, 접속 중이거나 새로 접속하는 모든 플레이어에게도 알린다.
  * 사전 릴리스(알파 등)도 포함해 가장 높은 버전을 기준으로 한다.
  *
@@ -178,8 +178,9 @@ class UpdateChecker(
     }
 
     companion object {
-        private const val RELEASES_URL = "https://api.github.com/repos/HKM7531/InvCaptive-Remastered/releases?per_page=20"
-        private const val ALLOWED_DOWNLOAD_PREFIX = "https://github.com/HKM7531/InvCaptive-Remastered/releases/download/"
+        private const val REPOSITORY = "hanjj753/InvCaptive-Remastered"
+        private const val RELEASES_URL = "https://api.github.com/repos/$REPOSITORY/releases?per_page=20"
+        private const val ALLOWED_DOWNLOAD_PREFIX = "https://github.com/$REPOSITORY/releases/download/"
         private const val ASSET_NAME = "InvCaptive.jar"
         private const val MAX_JAR_BYTES = 20L * 1024 * 1024
         private const val CHECK_INTERVAL_TICKS = 20L * 60 * 60
@@ -192,7 +193,7 @@ class UpdateChecker(
         private val TOKEN = Regex("[0-9]+|[A-Za-z]+")
 
         /**
-         * 버전 비교. "26.3.0" 같은 숫자 부분을 먼저 비교하고, "-a2" 같은 사전 릴리스 표기가 있으면
+         * 버전 비교. "1.0.0" 같은 숫자 부분을 먼저 비교하고, "-a2" 같은 사전 릴리스 표기가 있으면
          * 같은 숫자의 정식 버전보다 낮다. 사전 릴리스끼리는 a1 < a2 < a10 순서로 비교한다.
          */
         fun compareVersions(a: String, b: String): Int {

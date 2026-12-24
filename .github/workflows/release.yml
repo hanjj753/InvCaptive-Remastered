@@ -1,6 +1,6 @@
 name: Release
 
-# GitHub에서 릴리스를 게시하면 태그 이름을 버전으로 jar를 빌드해 그 릴리스에 첨부한다.
+# 이 저장소에서 릴리스(v1.0.0 등)를 게시하면 해당 버전으로 빌드해 같은 릴리스에 첨부한다.
 on:
   release:
     types: [published]
@@ -32,4 +32,5 @@ jobs:
         run: gh release upload "$TAG" build/libs/InvCaptive.jar --clobber
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event.release.tag_name }}

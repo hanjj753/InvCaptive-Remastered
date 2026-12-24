@@ -3,7 +3,6 @@ package com.github.monun.invcaptive.plugin
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.format.NamedTextColor
 import net.kyori.adventure.text.format.TextDecoration
-import org.bukkit.Bukkit
 import org.bukkit.Material
 import org.bukkit.NamespacedKey
 import org.bukkit.configuration.file.YamlConfiguration
@@ -14,7 +13,7 @@ import java.io.File
 import kotlin.math.min
 
 /**
- * 모든 플레이어가 공유하는 인벤토리.
+ * 한 그룹의 참여자들이 공유하는 인벤토리.
  *
  * NMS 없이 Bukkit API만 사용한다. 서버가 기준(canonical) 인벤토리를 하나 들고 있고,
  * 매 틱마다 (1) 플레이어 인벤토리의 변경을 기준 인벤토리로 모으고(pull)
@@ -23,32 +22,47 @@ import kotlin.math.min
  * 슬롯 번호는 Bukkit PlayerInventory 기준이다.
  * 0..35 = 일반 칸, 36..39 = 방어구(신발 -> 투구), 40 = 보조 손
  */
-object SharedInventory {
-    const val SIZE = 41
+class SharedInventory(private val participants: () -> Collection<Player>) {
+    companion object {
+        const val SIZE = 41
+
+        private val sealKey = NamespacedKey("invcaptive", "seal_condition")
+        private val lockKey = NamespacedKey("invcaptive", "lock_item")
+
+        fun isBarrier(item: ItemStack?): Boolean = item != null && item.type == Material.BARRIER
+        fun isSeal(item: ItemStack?): Boolean = sealConditionOf(item) != null
+        fun isLockItem(item: ItemStack?): Boolean = isBarrier(item) || isSeal(item)
+        fun isTaggedLockItem(item: ItemStack?): Boolean = isSeal(item) ||
+            (isBarrier(item) && item?.itemMeta?.persistentDataContainer?.has(lockKey, PersistentDataType.BYTE) == true)
+
+        private fun barrierItem(): ItemStack = ItemStack(Material.BARRIER).apply {
+            editMeta { it.persistentDataContainer.set(lockKey, PersistentDataType.BYTE, 1.toByte()) }
+        }
+        fun sealConditionOf(item: ItemStack?): String? {
+            if (item == null || item.type != Material.STRUCTURE_VOID) return null
+            return item.itemMeta?.persistentDataContainer?.get(sealKey, PersistentDataType.STRING)
+        }
+    }
 
     /** 봉인의 원인이 된 사망 정보 (Lore 에 표시) */
     data class DeathInfo(val playerName: String, val time: String, val message: Component?)
 
     private val slots = arrayOfNulls<ItemStack>(SIZE)
 
-    /** false 이면 공유와 잠금이 종료된 상태 (/invcaptive stop). /invcaptive 로 다시 시작한다. */
-    var active: Boolean = true
+    /** A stopped group keeps its progress and can be resumed without resetting. */
+    var active: Boolean = false
         private set
 
-    private val sealKey = NamespacedKey("invcaptive", "seal_condition")
+    var started: Boolean = false
+        private set
 
-    fun isBarrier(item: ItemStack?): Boolean = item != null && item.type == Material.BARRIER
-
-    /** 사망 페널티로 봉인된 칸의 표시 아이템(구조물 공허) */
-    fun isSeal(item: ItemStack?): Boolean = sealConditionOf(item) != null
-
-    /** 장벽이든 봉인이든 잠긴 칸의 표시 아이템 */
-    fun isLockItem(item: ItemStack?): Boolean = isBarrier(item) || isSeal(item)
-
-    /** 봉인 아이템에 기록된 해제 조건 id. 봉인 아이템이 아니면 null */
-    fun sealConditionOf(item: ItemStack?): String? {
-        if (item == null || item.type != Material.STRUCTURE_VOID) return null
-        return item.itemMeta?.persistentDataContainer?.get(sealKey, PersistentDataType.STRING)
+    fun start() {
+        if (!started) {
+            captive()
+        } else {
+            active = true
+            push(participants())
+        }
     }
 
     /** 해당 칸이 아직 장벽이나 봉인으로 잠겨 있는지 */
@@ -75,7 +89,7 @@ object SharedInventory {
     fun sync() {
         if (!active) return
 
-        val players = Bukkit.getOnlinePlayers()
+        val players = participants()
         pull(players)
         push(players)
     }
@@ -85,7 +99,7 @@ object SharedInventory {
      * 먼저 아직 반영되지 않은 플레이어 변경을 수집하고, 바꾼 뒤 바로 전원에게 반영한다.
      */
     fun <T> mutate(action: () -> T): T {
-        val players = Bukkit.getOnlinePlayers()
+        val players = participants()
         pull(players)
         val result = action()
         push(players)
@@ -93,7 +107,7 @@ object SharedInventory {
     }
 
     /** 플레이어 인벤토리 -> 기준 인벤토리 */
-    fun pull(players: Collection<out Player>) {
+    fun pull(players: Collection<Player>) {
         if (!active || players.isEmpty()) return
 
         val base = slots.copyOf()
@@ -118,7 +132,7 @@ object SharedInventory {
     }
 
     /** 기준 인벤토리 -> 플레이어 인벤토리 */
-    fun push(players: Collection<out Player>) {
+    fun push(players: Collection<Player>) {
         for (player in players) applyTo(player)
     }
 
@@ -170,34 +184,27 @@ object SharedInventory {
 
     // ---------------------------------------------------------------- game rules
 
-    /** /invcaptive : 공유를 (다시) 시작하고 전체 칸을 장벽으로 채운 뒤 핫바 첫 칸만 비운다 */
+    /** Initialize a new game, or reset it after explicit administrator confirmation. */
     fun captive() {
         active = true
+        started = true
 
         // 전부 덮어쓰므로 플레이어 변경을 먼저 수집(pull)할 필요가 없다
-        for (i in 0 until SIZE) slots[i] = ItemStack(Material.BARRIER)
+        for (i in 0 until SIZE) slots[i] = barrierItem()
         slots[0] = null
 
-        val players = Bukkit.getOnlinePlayers()
+        val players = participants()
         push(players)
 
         for (player in players) player.updateInventory()
     }
 
     /**
-     * /invcaptive stop : 장벽을 모두 치우고 공유를 끝낸다.
-     * 종료 시점의 공유 인벤토리 내용이 모든 플레이어에게 그대로 남는다.
+     * Pause without destroying slots. The group manager restores personal inventories.
      */
     fun stop() {
-        mutate {
-            for (i in 0 until SIZE) {
-                if (isLockItem(slots[i])) slots[i] = null
-            }
-        }
-
+        pull(participants())
         active = false
-
-        for (player in Bukkit.getOnlinePlayers()) player.updateInventory()
     }
 
     /** 해당 칸이 장벽이면 "새로운 인벤토리" 황금 사과로 바꾸고 true */
@@ -284,12 +291,14 @@ object SharedInventory {
     fun load(file: File) {
         if (!file.exists()) return
 
-        val yaml = YamlConfiguration.loadConfiguration(file)
+        val yaml = YamlConfiguration().apply { load(file) }
 
         active = yaml.getBoolean("active", true)
+        started = yaml.getBoolean("started", true)
 
         for (i in 0 until SIZE) {
             slots[i] = yaml.getItemStack("slots.$i").normalized()
+            if (isBarrier(slots[i])) slots[i] = barrierItem()
         }
     }
 
@@ -299,13 +308,14 @@ object SharedInventory {
         val yaml = YamlConfiguration()
 
         yaml.set("active", active)
+        yaml.set("started", started)
 
         for (i in 0 until SIZE) {
             slots[i]?.let { yaml.set("slots.$i", it) }
         }
 
         file.parentFile?.mkdirs()
-        yaml.save(file)
+        saveYamlAtomically(yaml, file)
     }
 
     // ---------------------------------------------------------------- helpers

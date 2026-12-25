@@ -10,13 +10,15 @@ import org.bukkit.entity.Player
 import org.bukkit.inventory.ItemStack
 import org.bukkit.persistence.PersistentDataType
 import java.io.File
+import java.util.UUID
 import kotlin.math.min
 
 /**
  * 한 그룹의 참여자들이 공유하는 인벤토리.
  *
  * NMS 없이 Bukkit API만 사용한다. 서버가 기준(canonical) 인벤토리를 하나 들고 있고,
- * 매 틱마다 (1) 플레이어 인벤토리의 변경을 기준 인벤토리로 모으고(pull)
+ * InventoryTransactions가 같은 그룹의 동시 변경을 이벤트에서 먼저 막는다.
+ * 매 틱마다 (1) 허용된 편집자의 변경을 기준 인벤토리로 모으고(pull)
  * (2) 기준 인벤토리를 모든 플레이어에게 복제한다(push).
  *
  * 슬롯 번호는 Bukkit PlayerInventory 기준이다.
@@ -48,6 +50,39 @@ class SharedInventory(private val participants: () -> Collection<Player>) {
     data class DeathInfo(val playerName: String, val time: String, val message: Component?)
 
     private val slots = arrayOfNulls<ItemStack>(SIZE)
+
+    // Vanilla finishes an action after its Bukkit event returns. Until the next commit,
+    // only that player may write the group's replicated inventories.
+    private var editor: UUID? = null
+    private val awaitingRollback = mutableSetOf<UUID>()
+
+    fun beginInteraction(player: Player): Boolean {
+        if (!active) return true
+        if (player.uniqueId in awaitingRollback) return false
+        val current = editor
+        if (current != null && current != player.uniqueId) return false
+        editor = player.uniqueId
+        return true
+    }
+
+    fun markCancelledInteraction(player: Player): Boolean = awaitingRollback.add(player.uniqueId)
+
+    fun finishCancelledInteraction(player: Player) {
+        awaitingRollback.remove(player.uniqueId)
+        applyTo(player)
+    }
+
+    fun forgetInteraction(player: Player) {
+        awaitingRollback.remove(player.uniqueId)
+        if (editor == player.uniqueId) editor = null
+    }
+
+    /** Non-cancellable lifecycle changes run after the preceding action has finished. */
+    fun beginLifecycleChange(player: Player) {
+        sync()
+        finishCancelledInteraction(player)
+        editor = player.uniqueId
+    }
 
     /** A stopped group keeps its progress and can be resumed without resetting. */
     var active: Boolean = false
@@ -92,6 +127,7 @@ class SharedInventory(private val participants: () -> Collection<Player>) {
         val players = participants()
         pull(players)
         push(players)
+        editor = null
     }
 
     /**
@@ -114,6 +150,8 @@ class SharedInventory(private val participants: () -> Collection<Player>) {
         val claimed = BooleanArray(SIZE)
 
         for (player in players) {
+            if (player.uniqueId in awaitingRollback) continue
+            if (editor != null && player.uniqueId != editor) continue
             val inventory = player.inventory
 
             for (slot in 0 until SIZE) {
@@ -138,7 +176,7 @@ class SharedInventory(private val participants: () -> Collection<Player>) {
 
     /** 접속 직후처럼 한 명에게만 기준 인벤토리를 덮어쓸 때 */
     fun applyTo(player: Player) {
-        if (!active) return
+        if (!active || player.uniqueId in awaitingRollback) return
 
         val inventory = player.inventory
 
@@ -151,7 +189,9 @@ class SharedInventory(private val participants: () -> Collection<Player>) {
     }
 
     /**
-     * 늦게 변경한 쪽이 덮어써지면서 아이템이 사라지거나 복제되지 않도록 처리한다.
+     * 이벤트 없이 인벤토리를 바꾸는 외부 코드에 대한 기존 충돌 처리.
+     * 커서·월드로 이동한 내용물은 스냅샷만으로 복구할 수 없으므로 일반 플레이의
+     * 동시 수정은 InventoryTransactions에서 이동 전에 차단한다.
      * - 빈 칸에 새 아이템을 넣은 경우: 그 아이템을 플레이어 위치에 드롭
      * - 같은 아이템을 더 주운 경우: 늘어난 만큼만 합치고 넘치면 드롭
      * - 그 외(꺼내기, 이동 등): 변경을 무시
@@ -188,6 +228,7 @@ class SharedInventory(private val participants: () -> Collection<Player>) {
     fun captive() {
         active = true
         started = true
+        editor = null
 
         // 전부 덮어쓰므로 플레이어 변경을 먼저 수집(pull)할 필요가 없다
         for (i in 0 until SIZE) slots[i] = barrierItem()
@@ -293,6 +334,8 @@ class SharedInventory(private val participants: () -> Collection<Player>) {
 
         val yaml = YamlConfiguration().apply { load(file) }
 
+        editor = null
+        awaitingRollback.clear()
         active = yaml.getBoolean("active", true)
         started = yaml.getBoolean("started", true)
 

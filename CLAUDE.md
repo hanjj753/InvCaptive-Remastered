@@ -10,13 +10,15 @@ noonmaru/inv-captive 0.2.0 원작 → HKM7531/InvCaptive-Remastered 2차 수정�
 - 이름별 참여 가능 명단과 실제 UUID 참여 상태는 별개다. 등록만으로 참여시키지 않는다. 1인 그룹도 지원한다.
 - 참여 전에 개인 인벤토리를 백업하고, 그룹 전환 중에도 유지한다. 탈퇴·일시 중지 시 원본 개인 인벤토리를 복원한다.
 - 이벤트·봉인 조건·공지·관리 화면·콜백에 대상 그룹을 명시적으로 전달한다. 다른 그룹이나 미참여자에게 상태를 적용하지 않는다.
+- 인벤토리를 바꾸는 일반 플레이 이벤트는 `InventoryTransactions`에서 그룹별 편집자를 먼저 확보한다. 취소된 드롭의 서버 롤백이 끝나기 전에는 해당 플레이어를 pull/push에서 제외하고 다음 틱에 다시 맞춘다.
+- 그룹 변경·퇴장·사망·정상 종료 시 미반영 변경과 커서·제작 칸을 먼저 정리한다. 공유 아이템이 개인 인벤토리 백업에 섞이거나 커서에 남아 유실되지 않도록 한다.
 
 ## 빌드 / 환경
 - 서버 Paper 26.2 (26.3에서도 로드되도록 `api-version: '26.2'`, `paper-api:26.2.build.+`로 컴파일)
 - JDK 25, Kotlin 2.3.0 (jvmTarget 25), Gradle wrapper 9.1.0
 - 빌드: `.\gradlew.bat build` (Windows PowerShell) → `build/libs/InvCaptive.jar` 를 서버 `plugins/`에 넣음
 - Kotlin stdlib는 jar에 포함. NMS/ProtocolLib/외부 라이브러리 의존성 없음
-- `src/test/kotlin`의 JUnit/MockBukkit 테스트로 그룹 격리, 개인 인벤토리 복원, 저장 재로드, 레거시 이전, 초기화 확인을 검증한다. 실제 Paper의 Dialog 화면 렌더링은 MockBukkit이 구현하지 않는다.
+- `src/test/kotlin`의 JUnit/MockBukkit 테스트 42개로 그룹 격리, 개인 인벤토리 복원, 저장 재로드, 레거시 이전, 초기화 확인과 컨테이너 동시 조작을 검증한다. 컨테이너 테스트는 실제 이벤트 디스패치 후 허용된 동작만 서버 후속 처리를 모사한다. 실제 Minecraft 클라이언트/Paper 엔진 테스트가 아니며 `player.dat` 쓰기는 대체한다. 실제 서버 수동 검사는 README에 기록한다.
 
 ## 릴리스
 - 추가 수정본의 플러그인 버전은 Minecraft/Paper 버전과 독립적으로 `1.0.0`부터 시작한다. 업데이트 확인 및 자동 다운로드는 `hanjj753/InvCaptive-Remastered`만 사용한다. 원작·기반 수정본 링크는 출처 표기용으로 남긴다.
@@ -26,10 +28,11 @@ noonmaru/inv-captive 0.2.0 원작 → HKM7531/InvCaptive-Remastered 2차 수정�
 ## 구조 (`src/main/kotlin/com/github/monun/invcaptive/plugin/`)
 - `InvCaptivePlugin.kt`: 이벤트(클릭/드롭/상호작용/아이템 생성/손 바꾸기 방벽 보호, 블록 파괴, 사망), 명령어, 대화상자(Dialog) 목록, 제외 목록 파일 처리
 - `InventoryGroups.kt`: 그룹별 인벤토리/블록 기록, 실제 참여, 개인 인벤토리 백업·복원, 레거시 이전과 저장
+- `InventoryTransactions.kt`: 그룹별 동시 변경 사전 차단, 다음 틱 롤백 재동기화, 창 닫기·사망·토템 소비 경계 처리 (`1.0.1`)
 - `GroupRoster.kt`: 그룹 ID와 이름별 참여 가능 명단 (빈 명단은 공개 그룹)
 - `GroupCommands.kt`: 선택 창, join/solo/leave/group/reset/stop 명령과 관리자 대상 선택
 - `ResetConfirmations.kt`: 발신자·그룹·revision·30초 만료를 검증하는 일회성 확인
-- `SharedInventory.kt`: 그룹별 인스턴스. 실제 참여자만 pull/push하며 같은 틱 충돌을 처리. start는 재개, captive는 최초 시작/확인된 초기화, stop은 진행 보존 일시 중지
+- `SharedInventory.kt`: 그룹별 인스턴스. 일반 조작 중에는 허용된 편집자만 pull하고 참여자에게 push. 스냅샷 충돌 처리는 이벤트 없는 외부 변경의 보조 수단이며 커서·월드 이동을 복구하지 못한다. start는 재개, captive는 최초 시작/확인된 초기화, stop은 진행 보존 일시 중지
 - `BlockLog.kt`: 그룹별 인스턴스. 파괴한 블록과 칸 해제 기록
 - `BlockNames.kt`: 한국어 이름 표(정렬·벽 블록 표시용). `displayName()`은 벽 블록(번역 키가 일반 블록과 같은 경우)에 고정 한국어 이름을 씀
 - `resources/ko_kr_blocks.properties`: 한국어 블록 이름 1,276개 (`block.minecraft.<id>=이름`). 사용자가 준 `minecraft_blocks_ko_with_ids_26.txt`의 ID와 일치하도록 맞춤

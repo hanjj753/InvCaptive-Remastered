@@ -24,6 +24,7 @@ class InventoryGroups(private val plugin: JavaPlugin) {
     private val enrolled = linkedMapOf<UUID, String>()
     private val personal = linkedMapOf<UUID, Array<ItemStack?>>()
     private val applied = mutableMapOf<UUID, String>()
+    private val settling = mutableSetOf<UUID>()
     private val indexFile get() = File(plugin.dataFolder, "groups.yml")
     private val personalFile get() = File(plugin.dataFolder, "personal-inventories.yml")
 
@@ -95,6 +96,7 @@ class InventoryGroups(private val plugin: JavaPlugin) {
         game.revision++
         for (player in Bukkit.getOnlinePlayers()) {
             if (enrolled[player.uniqueId] == game.id && !roster.canJoin(game.id, player.name)) {
+                prepareInventoryChange(player)
                 enrolled.remove(player.uniqueId)
             }
         }
@@ -114,6 +116,7 @@ class InventoryGroups(private val plugin: JavaPlugin) {
         val game = find(id) ?: throw IllegalArgumentException("존재하지 않는 그룹입니다.")
         require(roster.canJoin(game.id, player.name)) { "이 그룹에 등록된 플레이어가 아닙니다." }
         if (enrolled[player.uniqueId] == game.id && game.inventory.active && applied[player.uniqueId] == game.id) return game
+        prepareInventoryChange(player)
         sync()
         enrolled[player.uniqueId]?.let(::find)?.let { it.revision++ }
         enrolled[player.uniqueId] = game.id
@@ -126,6 +129,7 @@ class InventoryGroups(private val plugin: JavaPlugin) {
     }
 
     fun leave(player: Player) {
+        prepareInventoryChange(player)
         sync()
         enrolled.remove(player.uniqueId)?.let(::find)?.let { it.revision++ }
         saveIndex()
@@ -134,6 +138,7 @@ class InventoryGroups(private val plugin: JavaPlugin) {
     }
 
     fun reset(game: InventoryGroup) {
+        onlineMembers(game).forEach(::prepareInventoryChange)
         sync()
         game.inventory.captive()
         game.blocks.clear()
@@ -143,6 +148,7 @@ class InventoryGroups(private val plugin: JavaPlugin) {
     }
 
     fun stop(game: InventoryGroup) {
+        onlineMembers(game).forEach(::prepareInventoryChange)
         sync()
         game.inventory.stop()
         game.revision++
@@ -160,8 +166,39 @@ class InventoryGroups(private val plugin: JavaPlugin) {
     }
 
     fun onQuit(player: Player) {
+        val game = activeGroup(player)
+        prepareInventoryChange(player)
         saveAll()
+        game?.inventory?.forgetInteraction(player)
         applied.remove(player.uniqueId)
+    }
+
+    fun isSettling(player: Player): Boolean = player.uniqueId in settling
+
+    /** Close crafting/container views and settle the cursor before changing ownership or saving shutdown. */
+    fun prepareInventoryChange(player: Player) {
+        if (!settling.add(player.uniqueId)) return
+        try {
+            val game = activeGroup(player)
+            game?.inventory?.beginLifecycleChange(player)
+            // Detach the carried item before closing so neither vanilla nor another close
+            // handler can return it a second time or omit it from the ownership change.
+            val carried = player.itemOnCursor.clone()
+            player.setItemOnCursor(null)
+            player.closeInventory()
+            if (!carried.type.isAir && carried.amount > 0) {
+                player.inventory.addItem(carried).values.forEach { player.world.dropItemNaturally(player.location, it) }
+            }
+            game?.inventory?.sync()
+        } finally {
+            settling.remove(player.uniqueId)
+        }
+    }
+
+    fun shutdown() {
+        Bukkit.getOnlinePlayers().filter { activeGroup(it) != null }.forEach(::prepareInventoryChange)
+        sync()
+        saveAll()
     }
 
     private fun reconcileAll() = Bukkit.getOnlinePlayers().forEach(::reconcile)

@@ -104,6 +104,7 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
         groups.load()
         groupCommands = GroupCommands(this, groups)
         server.pluginManager.registerEvents(this, this)
+        server.pluginManager.registerEvents(InventoryTransactions(this, groups), this)
 
         // 이미 접속해 있는 플레이어(리로드 등)에게 공유 인벤토리 적용
         Bukkit.getOnlinePlayers().forEach(groups::onJoin)
@@ -152,7 +153,7 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
     }
 
     override fun onDisable() {
-        saveAll()
+        if (ready) groups.shutdown()
     }
 
     private fun saveAll() {

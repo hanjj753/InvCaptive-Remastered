@@ -145,6 +145,33 @@ class ContainerTransactionsTest {
         player.setItemOnCursor(empty())
     }
 
+    private fun inventoryOffhandSwap(player: Player, rawSlot: Int = rawSlot(player)): InventoryClickEvent {
+        val view = view(player)
+        val slotType = if (view.getInventory(rawSlot) == player.inventory && view.convertSlot(rawSlot) in 0..8) {
+            InventoryType.SlotType.QUICKBAR
+        } else InventoryType.SlotType.CONTAINER
+        val event = InventoryClickEvent(view, slotType, rawSlot,
+            ClickType.SWAP_OFFHAND, InventoryAction.HOTBAR_SWAP)
+        server.pluginManager.callEvent(event)
+        if (!event.isCancelled) {
+            val previous = view.getItem(rawSlot)?.clone()
+            view.setItem(rawSlot, player.inventory.itemInOffHand.clone())
+            player.inventory.setItemInOffHand(previous)
+        }
+        return event
+    }
+
+    private fun worldOffhandSwap(player: Player): PlayerSwapHandItemsEvent {
+        val event = PlayerSwapHandItemsEvent(player,
+            player.inventory.itemInOffHand.clone(), player.inventory.itemInMainHand.clone())
+        server.pluginManager.callEvent(event)
+        if (!event.isCancelled) {
+            player.inventory.setItemInMainHand(event.mainHandItem)
+            player.inventory.setItemInOffHand(event.offHandItem)
+        }
+        return event
+    }
+
     private fun assertItems(expected: List<ItemStack>, actual: List<ItemStack>) {
         assertEquals(expected.size, actual.size)
         expected.zip(actual).forEach { (a, b) ->
@@ -318,6 +345,99 @@ class ContainerTransactionsTest {
         tick()
         assertEquals(Material.EMERALD, bob.itemOnCursor.type)
         assertEquals(9, bundleItems(bob.inventory.getItem(0)!!).single().amount)
+    }
+
+    @Test
+    fun `inventory F key cannot move a locked offhand barrier into the shared hotbar`() {
+        alice.inventory.setItem(0, namedDiamonds(5))
+        groups.sync()
+        assertTrue(inventoryOffhandSwap(alice).isCancelled)
+        tick()
+        assertItems(listOf(namedDiamonds(5)), listOf(alice.inventory.getItem(0)!!))
+        assertItems(listOf(namedDiamonds(5)), listOf(bob.inventory.getItem(0)!!))
+        assertTrue(game.inventory.isLocked(40))
+        assertEquals(Material.BARRIER, bob.inventory.itemInOffHand.type)
+    }
+
+    @Test
+    fun `world F key cannot move a locked offhand barrier into the shared hotbar`() {
+        alice.inventory.setItem(0, namedDiamonds(5))
+        groups.sync()
+        assertTrue(worldOffhandSwap(alice).isCancelled)
+        tick()
+        assertItems(listOf(namedDiamonds(5)), listOf(bob.inventory.getItem(0)!!))
+        assertEquals(Material.BARRIER, bob.inventory.itemInOffHand.type)
+    }
+
+    @Test
+    fun `inventory F key cannot move a locked offhand barrier into an empty unlocked slot`() {
+        game.inventory.release(1)
+        alice.inventory.setItem(1, null)
+        groups.sync()
+        assertTrue(inventoryOffhandSwap(alice, rawSlot(alice, 1)).isCancelled)
+        tick()
+        assertFalse(game.inventory.isLocked(1))
+        assertNull(bob.inventory.getItem(1))
+        assertEquals(Material.BARRIER, bob.inventory.itemInOffHand.type)
+    }
+
+    @Test
+    fun `inventory F key cannot export an offhand barrier into an external container`() {
+        view(alice).topInventory.setItem(0, namedDiamonds(5))
+        assertTrue(inventoryOffhandSwap(alice, 0).isCancelled)
+        tick()
+        assertItems(listOf(namedDiamonds(5)), listOf(view(alice).topInventory.getItem(0)!!))
+        assertEquals(Material.BARRIER, alice.inventory.itemInOffHand.type)
+        assertTrue(game.inventory.isLocked(40))
+    }
+
+    @Test
+    fun `inventory F key also protects a sealed offhand slot`() {
+        game.inventory.release(40)
+        val sealed = game.inventory.sealRandomSlot(SharedInventory.DeathInfo("Alice", "test", null)) {
+            SealConditions.obtain(Material.EMERALD)
+        }
+        assertEquals(40, sealed)
+        alice.inventory.setItem(0, namedDiamonds(5))
+        groups.sync()
+        assertTrue(inventoryOffhandSwap(alice).isCancelled)
+        tick()
+        assertItems(listOf(namedDiamonds(5)), listOf(bob.inventory.getItem(0)!!))
+        assertEquals("obtain:EMERALD", SharedInventory.sealConditionOf(bob.inventory.itemInOffHand))
+        assertFalse(SharedInventory.isSeal(bob.inventory.getItem(0)))
+    }
+
+    @Test
+    fun `F key swaps between unlocked slots remain allowed in inventory and world`() {
+        game.inventory.release(40)
+        alice.inventory.setItem(0, namedDiamonds(5))
+        alice.inventory.setItemInOffHand(ItemStack(Material.EMERALD, 3))
+        groups.sync()
+        assertFalse(inventoryOffhandSwap(alice).isCancelled)
+        tick()
+        assertEquals(Material.EMERALD, bob.inventory.getItem(0)?.type)
+        assertEquals(3, bob.inventory.getItem(0)?.amount)
+        assertItems(listOf(namedDiamonds(5)), listOf(bob.inventory.itemInOffHand))
+        assertFalse(worldOffhandSwap(bob).isCancelled)
+        tick()
+        assertItems(listOf(namedDiamonds(5)), listOf(alice.inventory.getItem(0)!!))
+        assertEquals(Material.EMERALD, alice.inventory.itemInOffHand.type)
+        assertEquals(3, alice.inventory.itemInOffHand.amount)
+    }
+
+    @Test
+    fun `inventory F key cannot bypass another members pending bundle edit`() {
+        game.inventory.release(40)
+        alice.inventory.setItemInOffHand(ItemStack(Material.EMERALD, 3))
+        alice.inventory.setItem(0, bundle(namedDiamonds(10)))
+        groups.sync()
+        assertFalse(withdrawOne(alice).isCancelled)
+        assertTrue(inventoryOffhandSwap(bob).isCancelled)
+        tick()
+        assertItems(listOf(namedDiamonds(9)), bundleItems(bob.inventory.getItem(0)!!))
+        assertEquals(Material.EMERALD, bob.inventory.itemInOffHand.type)
+        assertEquals(3, bob.inventory.itemInOffHand.amount)
+        assertEquals(1, alice.itemOnCursor.amount)
     }
 
     @Test

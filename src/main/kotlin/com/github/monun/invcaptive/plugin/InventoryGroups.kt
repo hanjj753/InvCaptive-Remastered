@@ -1,6 +1,7 @@
 package com.github.monun.invcaptive.plugin
 
 import org.bukkit.Bukkit
+import org.bukkit.Material
 import org.bukkit.configuration.file.YamlConfiguration
 import org.bukkit.entity.Player
 import org.bukkit.inventory.ItemStack
@@ -14,11 +15,17 @@ import java.util.UUID
 class InventoryGroup(val id: String, participants: () -> Collection<Player>) {
     val inventory = SharedInventory(participants)
     val blocks = BlockLog()
+    var slotBlocks: Map<Material, Int> = emptyMap()
+        internal set
     var revision = 0L
 }
 
 /** Owns persistent group progress, opt-in membership and pre-game personal inventories. */
-class InventoryGroups(private val plugin: JavaPlugin) {
+class InventoryGroups(
+    private val plugin: JavaPlugin,
+    private val legacySlotAssignments: Map<Material, Int> = emptyMap(),
+    private val createSlotAssignments: () -> Map<Material, Int> = { emptyMap() }
+) {
     val roster = GroupRoster()
     private val games = linkedMapOf<String, InventoryGroup>()
     private val enrolled = linkedMapOf<UUID, String>()
@@ -37,9 +44,11 @@ class InventoryGroups(private val plugin: JavaPlugin) {
     }
     fun choices(player: Player): List<InventoryGroup> = all().filter { roster.canJoin(it.id, player.name) }
 
-    private fun instantiate(id: String): InventoryGroup = games.getOrPut(GroupRoster.key(id)) {
+    private fun instantiate(id: String, restoring: Boolean = false): InventoryGroup = games.getOrPut(GroupRoster.key(id)) {
         val key = GroupRoster.key(id)
-        InventoryGroup(key) { games[key]?.let(::onlineMembers).orEmpty() }
+        InventoryGroup(key) { games[key]?.let(::onlineMembers).orEmpty() }.apply {
+            if (!restoring) slotBlocks = createSlotAssignments().toMap()
+        }
     }
 
     fun load() {
@@ -49,9 +58,11 @@ class InventoryGroups(private val plugin: JavaPlugin) {
             require(yaml.getInt("format", 1) == 1) { "지원하지 않는 groups.yml 형식입니다." }
             for (id in yaml.getConfigurationSection("groups")?.getKeys(false).orEmpty()) {
                 roster.set(id, yaml.getStringList("groups.$id.members"))
-                val game = instantiate(id)
+                val game = instantiate(id, restoring = true)
+                game.slotBlocks = loadSlotAssignments(game)
                 game.inventory.load(File(groupFolder(game), "inventory.yml"))
                 game.blocks.load(File(groupFolder(game), "broken-blocks.yml"))
+                saveSlotAssignments(game)
             }
             for (uuid in yaml.getConfigurationSection("participants")?.getKeys(false).orEmpty()) {
                 val id = yaml.getString("participants.$uuid") ?: continue
@@ -77,7 +88,8 @@ class InventoryGroups(private val plugin: JavaPlugin) {
         val known = Bukkit.getOfflinePlayers().mapNotNull { player -> player.name?.let { player.uniqueId to it } } +
             Bukkit.getOnlinePlayers().map { it.uniqueId to it.name }
         roster.set("legacy", known.map { it.second }.distinctBy { GroupRoster.key(it) })
-        val game = instantiate("legacy")
+        val game = instantiate("legacy", restoring = true)
+        game.slotBlocks = loadSlotAssignments(game)
         game.inventory.load(oldInventory)
         game.blocks.load(File(plugin.dataFolder, "broken-blocks.yml"))
         known.forEach { (uuid, _) -> enrolled[uuid] = game.id }
@@ -236,6 +248,36 @@ class InventoryGroups(private val plugin: JavaPlugin) {
     private fun saveGame(game: InventoryGroup) {
         game.inventory.save(File(groupFolder(game), "inventory.yml"))
         game.blocks.save(File(groupFolder(game), "broken-blocks.yml"))
+        saveSlotAssignments(game)
+    }
+
+    private fun loadSlotAssignments(game: InventoryGroup): Map<Material, Int> {
+        val file = File(groupFolder(game), "slot-blocks.yml")
+        // Older releases used one server-wide table. Freeze that table for existing
+        // groups rather than silently changing the conditions of an ongoing game.
+        if (!file.exists()) return legacySlotAssignments.toMap()
+        val yaml = YamlConfiguration().apply { load(file) }
+        require(yaml.getInt("format") == 1) { "지원하지 않는 블록 배정 형식입니다: $file" }
+        val blocks = yaml.getStringList("blocks").map { name ->
+            Material.matchMaterial(name)?.takeIf { it.isBlock && !it.isAir }
+                ?: throw IllegalArgumentException("알 수 없는 해제 블록 '$name': $file")
+        }
+        require(blocks.size == SharedInventory.SIZE && blocks.distinct().size == SharedInventory.SIZE) {
+            "해제 블록은 중복 없는 ${SharedInventory.SIZE}개여야 합니다: $file"
+        }
+        return blocks.mapIndexed { slot, type -> type to slot }.toMap()
+    }
+
+    private fun saveSlotAssignments(game: InventoryGroup) {
+        if (game.slotBlocks.isEmpty()) return // A state-only manager may omit the allocation factory.
+        require(game.slotBlocks.size == SharedInventory.SIZE &&
+            game.slotBlocks.values.toSet() == (0 until SharedInventory.SIZE).toSet()) {
+            "모든 슬롯에 해제 블록이 하나씩 있어야 합니다: ${game.id}"
+        }
+        val yaml = YamlConfiguration()
+        yaml.set("format", 1)
+        yaml.set("blocks", game.slotBlocks.entries.sortedBy { it.value }.map { it.key.name })
+        saveYamlAtomically(yaml, File(groupFolder(game), "slot-blocks.yml"))
     }
 
     private fun saveIndex() {

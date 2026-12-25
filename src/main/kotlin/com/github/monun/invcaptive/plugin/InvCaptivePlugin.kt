@@ -34,6 +34,7 @@ import org.bukkit.event.block.BlockBreakEvent
 import org.bukkit.event.entity.EntityDeathEvent
 import org.bukkit.event.entity.ItemSpawnEvent
 import org.bukkit.event.entity.PlayerDeathEvent
+import org.bukkit.event.inventory.ClickType
 import org.bukkit.event.inventory.InventoryAction
 import org.bukkit.event.inventory.InventoryClickEvent
 import org.bukkit.event.player.PlayerDropItemEvent
@@ -87,8 +88,6 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
         )
     }
 
-    private lateinit var slotsByType: EnumMap<Material, Int>
-
     private lateinit var groups: InventoryGroups
     private lateinit var groupCommands: GroupCommands
     private var ready = false
@@ -98,9 +97,10 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
         loadExcluded()
 
         val seed = loadSeed()
-        slotsByType = createSlotMap(seed)
 
-        groups = InventoryGroups(this)
+        groups = InventoryGroups(this,
+            legacySlotAssignments = createSlotMap(seed),
+            createSlotAssignments = { createSlotMap(Random.nextLong()) })
         groups.load()
         groupCommands = GroupCommands(this, groups)
         server.pluginManager.registerEvents(this, this)
@@ -125,7 +125,7 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
     private var updateChecker: UpdateChecker? = null
 
     /** 사망 페널티 켜짐 여부 (config.yml 의 death-penalty) */
-    private var deathPenalty = false
+    private var deathPenalty = true
 
     /** 사망 페널티 난이도 (config.yml 의 death-penalty-difficulty) */
     private enum class Difficulty(val label: String, val description: String) {
@@ -134,7 +134,7 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
         EXTREME("Extreme", "Hard + 해제에 쓰이지 않은 캔 블록도 봉인 해제 조건에 포함")
     }
 
-    private var difficulty = Difficulty.NORMAL
+    private var difficulty = Difficulty.HARD
 
     private fun setDifficulty(value: Difficulty) {
         difficulty = value
@@ -193,11 +193,21 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
             changed = true
         }
 
+        if (!config.contains("death-penalty")) {
+            config.set("death-penalty", true)
+            changed = true
+        }
+
+        if (!config.contains("death-penalty-difficulty")) {
+            config.set("death-penalty-difficulty", "hard")
+            changed = true
+        }
+
         if (changed) config.save(file)
 
-        deathPenalty = config.getBoolean("death-penalty", false)
+        deathPenalty = config.getBoolean("death-penalty", true)
         difficulty = Difficulty.values().firstOrNull { it.name.equals(config.getString("death-penalty-difficulty"), true) }
-            ?: Difficulty.NORMAL
+            ?: Difficulty.HARD
 
         return config.getLong("seed")
     }
@@ -368,23 +378,22 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
     @EventHandler
     fun onInventoryClick(event: InventoryClickEvent) {
         val player = event.whoClicked as? Player ?: return
-        if (groups.activeGroup(player) == null) return
+        val game = groups.activeGroup(player) ?: return
 
         if (SharedInventory.isLockItem(event.currentItem)) {
             event.isCancelled = true
             return
         }
 
-        if (event.action == InventoryAction.HOTBAR_SWAP) {
-            val button = event.hotbarButton
-
-            if (button in 0 until SharedInventory.SIZE) {
-                val item = event.whoClicked.inventory.getItem(button)
-
-                if (SharedInventory.isLockItem(item)) {
-                    event.isCancelled = true
-                }
-            }
+        // F inside an inventory is SWAP_OFFHAND with hotbarButton == -1, not
+        // PlayerSwapHandItemsEvent. Protect both sides, including chest/empty slots.
+        val swappedSlot = when {
+            event.click == ClickType.SWAP_OFFHAND -> 40
+            event.action == InventoryAction.HOTBAR_SWAP -> event.hotbarButton.takeIf { it in 0..8 }
+            else -> null
+        } ?: return
+        if (game.inventory.isLocked(swappedSlot) || SharedInventory.isLockItem(player.inventory.getItem(swappedSlot))) {
+            event.isCancelled = true
         }
     }
 
@@ -455,7 +464,7 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
             if (condition == "break:${type.name}") unseal(game, sealed, condition, playerName)
         }
 
-        val slot = slotsByType[type] ?: return false
+        val slot = game.slotBlocks[type] ?: return false
 
         if (!game.inventory.release(slot)) return false
 
@@ -467,7 +476,7 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
 
         val blockName = BlockNames.displayName(type, NamedTextColor.GOLD)
 
-        broadcast(game,
+        announceUnlock(game,
             Component.text()
                 .append(Component.text(playerName, NamedTextColor.RED))
                 .append(Component.text("님이 "))
@@ -581,7 +590,7 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
         message.append(Component.text(if (playerName != null) "하여 " else " 조건을 달성하여 "))
         message.append(Component.text("인벤토리 봉인이 한칸 해제되었습니다!"))
 
-        broadcast(game, message.build())
+        announceUnlock(game, message.build())
     }
 
     override fun onCommand(sender: CommandSender, command: Command, label: String, args: Array<out String>): Boolean {
@@ -729,6 +738,11 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
 
     private fun broadcast(game: InventoryGroup, message: Component) {
         groups.onlineMembers(game).forEach { it.sendMessage(message) }
+    }
+
+    private fun announceUnlock(game: InventoryGroup, message: Component) {
+        val announcement = Component.text("[${game.id}] ", NamedTextColor.AQUA).append(message)
+        Bukkit.getOnlinePlayers().forEach { it.sendMessage(announcement) }
     }
 
     private fun requirePermission(sender: CommandSender, node: String): Boolean {
@@ -1053,7 +1067,7 @@ open class InvCaptivePlugin : JavaPlugin(), Listener {
 
     /** 슬롯별로 어떤 블록을 부수면 해제되는지, 현재 잠겨 있는지 표시 */
     private fun sendSlotList(game: InventoryGroup, sender: CommandSender) {
-        val entries = slotsByType.entries.sortedBy { it.value }
+        val entries = game.slotBlocks.entries.sortedBy { it.value }
         val lockedCount = entries.count { game.inventory.isBarrierSlot(it.value) }
 
         sender.sendMessage(Component.text("[${game.id}] 슬롯별 해제 블록 (잠김 $lockedCount/${entries.size})", NamedTextColor.YELLOW))

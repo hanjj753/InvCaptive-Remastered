@@ -35,6 +35,46 @@ class PluginCommandsTest {
     private fun player(name: String): TestPlayer = TestPlayer(server, name).also { server.addPlayer(it) }
 
     @Test
+    fun `plugin allocates distinct group tables and uses each table for real block unlock events`() {
+        val alice = player("Alice")
+        val bob = player("Bob")
+        server.dispatchCommand(server.consoleSender, "inv group set red Alice")
+        server.dispatchCommand(server.consoleSender, "inv group set blue Bob")
+        server.dispatchCommand(alice, "inv join red")
+        server.dispatchCommand(bob, "inv join blue")
+        val groups = InvCaptivePlugin::class.java.getDeclaredField("groups")
+            .apply { isAccessible = true }.get(plugin) as InventoryGroups
+        val red = groups.find("red")!!
+        val blue = groups.find("blue")!!
+        assertEquals(SharedInventory.SIZE, red.slotBlocks.size)
+        assertEquals(SharedInventory.SIZE, blue.slotBlocks.size)
+        assertNotEquals(red.slotBlocks, blue.slotBlocks)
+
+        // Pin STONE to different slots so the event regression is deterministic.
+        fun stoneAt(target: Int): Map<Material, Int> {
+            val pool = Material.values().filter { !it.isLegacy && it.isBlock && !it.isAir && it != Material.STONE }
+            val result = pool.take(SharedInventory.SIZE - 1).mapIndexed { index, type -> type to index + 1 }.toMap().toMutableMap()
+            val displaced = result.entries.first { it.value == target }.key
+            result[displaced] = 0
+            result[Material.STONE] = target
+            return result
+        }
+        red.slotBlocks = stoneAt(1)
+        blue.slotBlocks = stoneAt(2)
+        val block = alice.world.getBlockAt(10, 65, 10).apply { type = Material.STONE }
+        server.pluginManager.callEvent(BlockBreakEvent(block, alice))
+        assertFalse(red.inventory.isLocked(1))
+        assertTrue(red.inventory.isLocked(2))
+        assertTrue(blue.inventory.isLocked(2))
+        server.scheduler.performOneTick()
+        server.pluginManager.callEvent(BlockBreakEvent(block, bob))
+        assertFalse(blue.inventory.isLocked(2))
+        assertTrue(blue.inventory.isLocked(1))
+        assertEquals(1, red.blocks.releaseOf(Material.STONE)?.slot)
+        assertEquals(2, blue.blocks.releaseOf(Material.STONE)?.slot)
+    }
+
+    @Test
     fun `normal players can opt in and out and repeated joining never resets progress`() {
         val alice = player("Alice")
         alice.inventory.setItem(0, ItemStack(Material.APPLE, 4))

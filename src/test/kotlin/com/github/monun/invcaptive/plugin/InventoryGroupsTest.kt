@@ -38,6 +38,106 @@ class InventoryGroupsTest {
 
     private fun player(name: String): Player = TestPlayer(server, name).also { server.addPlayer(it) }
 
+    private fun assignment(offset: Int): Map<Material, Int> {
+        val pool = Material.values().filter { !it.isLegacy && it.isBlock && !it.isAir }.take(45)
+        return (0 until SharedInventory.SIZE).associate { pool[(it + offset) % pool.size] to it }
+    }
+
+    @Test
+    fun `new named and solo groups use separate tables and restore them without rerolling`() {
+        var generated = 0
+        groups = InventoryGroups(plugin, legacySlotAssignments = assignment(3),
+            createSlotAssignments = { assignment(generated++) }).also { it.load() }
+        groups.configure("red", listOf("Alice"))
+        groups.configure("blue", listOf("Bob"))
+        val solo = groups.joinSolo(player("Carol"))
+        val red = groups.find("red")!!
+        val blue = groups.find("blue")!!
+        assertEquals(assignment(0), red.slotBlocks)
+        assertEquals(assignment(1), blue.slotBlocks)
+        assertEquals(assignment(2), solo.slotBlocks)
+        assertFalse(red.inventory.started)
+        assertFalse(blue.inventory.started)
+        groups.configure("red", listOf("Alice", "Dave"))
+        assertEquals(3, generated)
+        val restored = InventoryGroups(plugin, legacySlotAssignments = assignment(4),
+            createSlotAssignments = { fail("Loading must not regenerate saved assignments") }).also { it.load() }
+        assertEquals(red.slotBlocks, restored.find("red")!!.slotBlocks)
+        assertEquals(blue.slotBlocks, restored.find("blue")!!.slotBlocks)
+        assertEquals(solo.slotBlocks, restored.find(solo.id)!!.slotBlocks)
+    }
+
+    @Test
+    fun `pre-table groups keep their legacy conditions and progress through the first upgrade`() {
+        val alice = player("Alice")
+        groups.configure("red", listOf("Alice"))
+        val game = groups.join(alice, "red")
+        game.inventory.release(2)
+        game.blocks.recordRelease(Material.DIRT, 2, "Alice")
+        alice.inventory.setItem(0, ItemStack(Material.DIAMOND, 9))
+        groups.saveAll()
+        val tableFile = File(plugin.dataFolder, "groups/red/slot-blocks.yml")
+        assertFalse(tableFile.exists()) // The pre-1.0.2 manager had no allocation table.
+        val upgraded = InventoryGroups(plugin, legacySlotAssignments = assignment(0),
+            createSlotAssignments = { assignment(1) }).also { it.load(); it.onJoin(alice) }
+        val restored = upgraded.find("red")!!
+        assertEquals(assignment(0), restored.slotBlocks)
+        assertEquals(9, restored.inventory.itemAt(0)?.amount)
+        assertFalse(restored.inventory.isLocked(2))
+        assertEquals("Alice", restored.blocks.releaseOf(Material.DIRT)?.player)
+        assertTrue(tableFile.exists())
+        val secondLoad = InventoryGroups(plugin, legacySlotAssignments = assignment(3)).also { it.load() }
+        assertEquals(assignment(0), secondLoad.find("red")!!.slotBlocks)
+    }
+
+    @Test
+    fun `stopping rejoining and confirmed resetting retain a groups allocation table`() {
+        groups = InventoryGroups(plugin, createSlotAssignments = { assignment(2) }).also { it.load() }
+        val alice = player("Alice")
+        groups.configure("red", listOf("Alice"))
+        val red = groups.join(alice, "red")
+        groups.stop(red)
+        groups.join(alice, "red")
+        assertEquals(assignment(2), red.slotBlocks)
+        groups.reset(red)
+        assertEquals(assignment(2), red.slotBlocks)
+        val restored = InventoryGroups(plugin).also { it.load() }
+        assertEquals(assignment(2), restored.find("red")!!.slotBlocks)
+    }
+
+    @Test
+    fun `a corrupt assignment file fails without replacing progress or silently rerolling`() {
+        groups = InventoryGroups(plugin, createSlotAssignments = { assignment(1) }).also { it.load() }
+        groups.configure("red", listOf("Alice"))
+        groups.join(player("Alice"), "red")
+        val inventoryFile = File(plugin.dataFolder, "groups/red/inventory.yml")
+        val savedProgress = inventoryFile.readText()
+        val tableFile = File(plugin.dataFolder, "groups/red/slot-blocks.yml")
+        val corrupt = "format: 1\nblocks:\n" + "- STONE\n".repeat(SharedInventory.SIZE)
+        tableFile.writeText(corrupt)
+        assertThrows(IllegalArgumentException::class.java) { InventoryGroups(plugin).load() }
+        assertEquals(savedProgress, inventoryFile.readText())
+        assertEquals(corrupt, tableFile.readText())
+    }
+
+    @Test
+    fun `single-inventory legacy migration preserves the old server allocation table`() {
+        player("Alice")
+        SharedInventory { emptyList() }.apply {
+            start()
+            release(4)
+            save(File(plugin.dataFolder, "inventory.yml"))
+        }
+        assertTrue(File(plugin.dataFolder, "groups.yml").delete())
+        val restored = InventoryGroups(plugin, legacySlotAssignments = assignment(0),
+            createSlotAssignments = { fail("Legacy migration must keep the old table") }).also { it.load() }
+        assertEquals(assignment(0), restored.find("legacy")!!.slotBlocks)
+        assertFalse(restored.find("legacy")!!.inventory.isLocked(4))
+        assertTrue(File(plugin.dataFolder, "inventory.yml").exists())
+        val secondLoad = InventoryGroups(plugin, legacySlotAssignments = assignment(1)).also { it.load() }
+        assertEquals(assignment(0), secondLoad.find("legacy")!!.slotBlocks)
+    }
+
     @Test
     fun `registration does not opt in and two groups never share items or unlock progress`() {
         val alice = player("Alice")
